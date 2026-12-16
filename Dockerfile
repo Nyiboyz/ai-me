@@ -1,4 +1,4 @@
-# PersonalAI Node v3.1 — includes Chromium for Playwright browser tools.
+# PersonalAI Node v3.3 — includes Chromium for Playwright browser tools.
 # Slim alternative: build with --build-arg INSTALL_BROWSER=0 and a node base
 # via BASE_IMAGE=node:22-bookworm-slim (browser tools then need
 # BROWSER_WS_ENDPOINT pointing at a remote Playwright server).

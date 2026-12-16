@@ -109,7 +109,7 @@ async function boot(){
     state.settings.aiName=status.aiName||"PersonalAI";
     if(status.setupRequired)return renderSetup();
     const me=await api("GET","/api/me");
-    state.user=me.user;state.settings=me.settings||state.settings;
+    state.user=me.user;state.settings=me.settings||state.settings;state.node=me.node||null;
     await loadModels();await loadConversations();
     render();
   }catch(e){renderLogin(e.message);}
@@ -146,7 +146,7 @@ function renderLogin(msg=""){
 }
 async function doLogin(){
   try{const r=await api("POST","/api/login",{email:$("#email").value,password:$("#password").value});
-    state.user=r.user;const me=await api("GET","/api/me");state.settings=me.settings;
+    state.user=r.user;const me=await api("GET","/api/me");state.settings=me.settings;state.node=me.node||null;
     await loadModels();await loadConversations();render();
   }catch(e){renderLogin(e.message);}
 }
@@ -162,7 +162,7 @@ function targetOptions(selected="auto"){
 function shell(content,title){
   $("#root").innerHTML=`<div id="app">
   <aside id="sidebar">
-    <div class="brand"><div class="orb"></div><div class="brand-text"><b>${esc(state.settings.aiName)}</b><small>VM Edition v3.1</small></div></div>
+    <div class="brand"><div class="orb"></div><div class="brand-text"><b>${esc(state.settings.aiName)}</b><small>VM Edition v3.3</small></div></div>
     <nav>${NAV.map(([id,icon,label])=>`<button class="${state.page===id?"active":""}" onclick="go('${id}')">${icon}<span class="label">${label}</span></button>`).join("")}</nav>
     <div class="themes" id="themes"></div>
     <div class="small muted" style="padding:0 8px">${esc(state.user.name)} · ${esc(state.user.role)}<br>
@@ -524,6 +524,7 @@ async function renderAudit(){
 }
 async function renderSettings(){
   const secrets=await api("GET","/api/secrets").catch(()=>({secrets:[]}));
+  const bridge=(await api("GET","/api/bridge/status").catch(()=>({bridge:null}))).bridge;
   shell(`<div class="card"><h3>🏷️ AI nickname</h3><div class="row"><input id="s-name" value="${esc(state.settings.aiName)}">
   <button class="btn" onclick="saveSettings({aiName:$('#s-name').value})">Save</button></div>
   <h3>🎨 Theme</h3><div class="row">${THEMES.map(([id,name])=>`<button class="btn ghost" onclick="setTheme('${id}')">${name}</button>`).join("")}</div>
@@ -539,10 +540,43 @@ async function renderSettings(){
   ${secrets.secrets.map(s=>`<div class="row"><span>🔑 ${esc(s.name)}</span><button class="btn danger" onclick="deleteItem('/api/secrets/${esc(s.name)}')">Delete</button></div>`).join("")}
   <div class="row"><input id="sec-name" placeholder="github_token"><input id="sec-value" type="password" placeholder="value">
   <button class="btn" onclick="saveSecret()">Save secret</button></div></div>
+  <div class="card"><h3>🪪 Node identity (fleet)</h3>
+  ${state.node?`<p class="small">Node ID: <code>${esc(state.node.id)}</code><br>
+  Name: <b>${esc(state.node.name)}</b> · Kind: <span class="badge">${esc(state.node.kind)}</span>
+  <span class="muted">(${esc(state.node.idSource)})</span></p>
+  <p class="muted small">Register this exact Node ID in the Worker Fleet UI. Set
+  <code>NODE_ID</code> / <code>NODE_NAME</code> / <code>NODE_KIND</code> in <code>.env</code>
+  to change it, then restart the stack. Identity is not a secret; the pairing secret is never shown.</p>`
+  :'<p class="muted small">Node identity unavailable.</p>'}
+  ${bridge?`<p class="muted small">${bridge.configured?"Declared to Worker":"Would declare to Worker (bridge not configured)"}${bridge.declaredAt?` · as of ${esc(bridge.declaredAt)}`:""} — models: ${bridge.declaredModels?.length?bridge.declaredModels.map(m=>`<code>${esc(m)}</code>`).join(" "):"none yet"}<br>
+  Capabilities: ${bridge.capabilities?.length?bridge.capabilities.map(c=>`<span class="badge">${esc(c)}</span>`).join(" "):"none yet"}</p>`:""}
+  </div>
+  <div class="card"><h3>🌉 Wake bridge (Worker → this Node)</h3>
+  ${bridge?`<p class="small">${bridge.configured?'<span class="badge ok">configured</span>':'<span class="badge bad">not configured</span>'}
+  ${bridge.running?'<span class="badge ok">polling</span>':bridge.stoppedReason==="idle"?'<span class="badge">idle-stopped (machine can auto-pause)</span>':'<span class="badge">not polling</span>'}
+  ${bridge.instaboxConfigured?'<span class="badge ok">InstaBox suspend on idle</span>':""}</p>
+  <p class="muted small">Last poll: ${esc(bridge.lastPollAt||"never")}${bridge.lastPollStatus?` (HTTP ${bridge.lastPollStatus})`:""} ·
+  Last heartbeat: ${esc(bridge.lastHeartbeatAt||"never")}<br>
+  Last job: ${bridge.lastJob?`${esc(bridge.lastJob.type)} · ${esc(bridge.lastJob.status)} · ${esc(bridge.lastJob.at)}`:"none yet"}
+  (done ${bridge.jobsCompleted}, failed ${bridge.jobsFailed}, skipped not-for-this-node ${bridge.jobsSkipped||0})<br>
+  ${bridge.idleStopMinutes===0?"Idle stop: never (always-on node — polling continues indefinitely)."
+  :`Idle stop: after ${esc(bridge.idleStopMinutes)} min with no jobs${bridge.idleDeadlineAt&&bridge.running?` — currently ${esc(bridge.idleDeadlineAt)}`:""}.
+  Polling then stops completely (no keepalive) so the machine can auto-pause.`}</p>
+  ${bridge.lastError?`<p class="small">⚠️ Last error: ${esc(bridge.lastError)}</p>`:""}
+  ${bridge.suspend?`<p class="muted small">InstaBox suspend: ${bridge.suspend.ok?"requested":`failed${bridge.suspend.status?` (HTTP ${bridge.suspend.status})`:""}`} · ${esc(bridge.suspend.at)}</p>`:""}
+  <p class="muted small">Set in <code>.env</code> next to docker-compose.yml, then restart the stack. Values are never shown here:<br>
+  ${Object.entries(bridge.env).map(([k,v])=>`<code>${esc(k)}</code> ${v?"✅ set":"— not set"}`).join(" · ")}</p>
+  <button class="btn ghost" onclick="restartBridge()">↻ Restart polling</button>`
+  :'<p class="muted small">Bridge status is visible to owner/admin only.</p>'}
+  </div>
   <div class="card"><h3>♻️ Backup / restore</h3>
   <a class="btn" href="/api/backup">⬇ Download full backup (no secrets/keys)</a>
   <label style="display:block;margin-top:14px">Restore backup JSON</label><input type="file" id="restore-file" accept=".json">
   <button class="btn ghost" onclick="restoreBackup()">Restore (merge, skip duplicates)</button></div>`,"Settings");
+}
+async function restartBridge(){
+  try{await api("POST","/api/bridge/restart",{});notice("Wake bridge polling restarted (check status above).");render();}
+  catch(e){notice(e.message,true);}
 }
 async function saveSettings(patch){
   try{const r=await api("PUT","/api/settings",patch);state.settings=r.settings;notice("Settings saved.");render();}

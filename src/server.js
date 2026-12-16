@@ -1,6 +1,6 @@
 "use strict";
 /**
- * PersonalAI Node v3.1 — full VM/VPS edition.
+ * PersonalAI Node v3.3 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration.
  * More than a chatbot: chat + personas/memory/knowledge/images/tasks/
  * reminders/prompts, unified tools framework with approvals, custom
  * webhook + sandboxed JS tools, MCP connectors, Playwright browser tools,
@@ -15,11 +15,76 @@ const crypto = require("node:crypto");
 const { execFile, spawn } = require("node:child_process");
 const vm = require("node:vm");
 
-const VERSION = "3.1.0";
+const VERSION = "3.3.0";
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
 const OLLAMA_URL = (process.env.OLLAMA_URL || "http://ollama:11434").replace(/\/$/, "");
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
+
+// ---------- node identity (fleet declaration, v3.3) ----------
+/**
+ * Every install is one fleet "node" with a stable identity the Worker
+ * routes jobs by:
+ *   NODE_ID   stable slug, e.g. "proxmox-home" / "instabox-1". If unset,
+ *             one is generated once ("<kind>-<12 hex>") and persisted in
+ *             the data volume (node-identity.json) so restarts/upgrades
+ *             keep the same id. An env NODE_ID always wins and is also
+ *             written to that file, so removing it from .env later does
+ *             not silently change the node's identity. To deliberately
+ *             reset identity, stop the app and delete node-identity.json
+ *             from the data volume (then re-register in the Worker).
+ *   NODE_NAME human label for the Fleet UI. Default: the node id.
+ *   NODE_KIND proxmox | instabox | oracle | modal | vps | other
+ *             (default "other"; unknown values fall back to "other").
+ * Identity is NOT a secret: it is shown in Settings and sent to the
+ * Worker (x-node-id header + declaration body). The pairing secret
+ * remains the only credential.
+ */
+const NODE_KINDS = ["proxmox", "instabox", "oracle", "modal", "vps", "other"];
+function slugifyNodeId(value) {
+  const slug = String(value ?? "").trim().toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64).replace(/-+$/, "");
+  return slug || null;
+}
+function normalizeNodeKind(value) {
+  const kind = String(value ?? "").trim().toLowerCase();
+  return NODE_KINDS.includes(kind) ? kind : "other";
+}
+function loadNodeIdentity(env = process.env, dataDir = DATA_DIR) {
+  const kind = normalizeNodeKind(env.NODE_KIND);
+  if (String(env.NODE_KIND ?? "").trim() && kind === "other" && String(env.NODE_KIND).trim().toLowerCase() !== "other")
+    console.warn(`[personalai] WARNING: NODE_KIND "${env.NODE_KIND}" is not one of ${NODE_KINDS.join("/")}; using "other".`);
+  if (String(env.NODE_ID ?? "").trim() && !slugifyNodeId(env.NODE_ID))
+    console.warn("[personalai] WARNING: NODE_ID has no slug characters (a-z, 0-9, dashes); generating/persisting an id instead.");
+  const file = path.join(dataDir, "node-identity.json");
+  let persisted = null;
+  try { persisted = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+  const persistedId = slugifyNodeId(persisted?.nodeId);
+  const envId = slugifyNodeId(env.NODE_ID);
+  let id, idSource;
+  if (envId) { id = envId; idSource = "env"; }
+  else if (persistedId) { id = persistedId; idSource = "persisted"; }
+  else { id = `${kind}-${crypto.randomBytes(6).toString("hex")}`; idSource = "generated"; }
+  // Persist env/generated ids (best-effort) so identity survives .env edits.
+  if (persistedId !== id) {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ nodeId: id, createdAt: persisted?.createdAt || new Date().toISOString() }, null, 2), { mode: 0o600 });
+      if (idSource === "generated") idSource = "generated-persisted";
+    } catch (e) {
+      if (idSource === "generated") {
+        idSource = "generated-unpersisted";
+        console.warn(`[personalai] WARNING: could not persist generated NODE_ID to ${file} (${e.message}). Set NODE_ID in .env or this id will change on restart.`);
+      }
+    }
+  }
+  const name = String(env.NODE_NAME ?? "").trim().slice(0, 80) || id;
+  return { id, name, kind, idSource };
+}
+const NODE_IDENTITY = loadNodeIdentity();
+const publicNodeIdentity = (identity = NODE_IDENTITY) => ({
+  id: identity.id, name: identity.name, kind: identity.kind, idSource: identity.idSource
+});
 
 // ---------- secret / encryption ----------
 function loadSecret() {
@@ -221,7 +286,7 @@ async function webSearch(query, limit = 5) {
   const failures = [];
   for (const [name, url] of attempts) {
     try {
-      const page = await fetchText(url, { headers: { "User-Agent": "Mozilla/5.0 (compatible; PersonalAI/3.1)" } });
+      const page = await fetchText(url, { headers: { "User-Agent": "Mozilla/5.0 (compatible; PersonalAI/3.3)" } });
       const results = page.ok ? parseRss(page.text, limit) : [];
       if (results.length) return { provider: name, results };
       failures.push(`${name}: ${page.status}/no results`);
@@ -698,6 +763,7 @@ async function startPull(name) {
       } catch (e) { if (!String(e.message).startsWith("Unexpected")) throw e; }
     }
     pullState = { active: false, model: name, status: "success", percent: 100, error: null };
+    declarationCache.at = 0; // re-declare models on next heartbeat
   } catch (error) { pullState = { active: false, model: name, status: "error", percent: null, error: error.message }; }
 }
 const RAM_GUIDANCE = [
@@ -763,7 +829,7 @@ function systemPrompt(user, persona) {
  * Chat engine with tool loop + approvals.
  * Returns { reply, conversation, toolsUsed, pendingApproval? }
  */
-async function runChat(user, { message, target, conversationId, personaId, useTools = true, title }) {
+async function runChat(user, { message, target, conversationId, personaId, useTools = true, title, autoApproveTools = false }) {
   const chosen = await resolveTarget(target);
   let conversation = conversationId ? db.conversations.find((c) => c.id === conversationId && c.userId === user.id) : null;
   if (!conversation) {
@@ -799,7 +865,7 @@ async function runChat(user, { message, target, conversationId, personaId, useTo
         messages.push({ role: "tool", content: JSON.stringify({ error: `Tool ${toolId} is disabled by policy.` }), tool_call_id: call.id });
         continue;
       }
-      if (setting.policy === "ask") {
+      if (setting.policy === "ask" && !autoApproveTools) {
         const approval = {
           id: uid(), userId: user.id, conversationId: conversation.id, toolId, args,
           target: chosen, messages, status: "pending", createdAt: now()
@@ -897,6 +963,737 @@ function startCron() {
   cronTimer.unref?.();
 }
 
+
+// ---------- fleet declaration: models + capabilities (v3.3) ----------
+/**
+ * The Node declares to the Worker what it can actually do right now:
+ *   { nodeId, name, kind, models: [..names..], capabilities: [..] }
+ * models = installed Ollama models (live /api/tags list, cached and
+ * refreshed periodically — default every 60s, on heartbeat and before
+ * evaluating a claimed job when the cache is stale) + the configured
+ * cloud provider models. Names only, never keys.
+ * capabilities are derived from enabled tools + real availability:
+ *   chat       a non-embedding local model or a cloud provider exists
+ *   browser    browser_open enabled (not "never") AND a browser is
+ *              actually available (Playwright installed, a remote
+ *              BROWSER_WS_ENDPOINT, or an injected test driver).
+ *              The slim image without Playwright does NOT declare it.
+ *   screenshot same availability via browser_screenshot
+ *   code       sandbox_run enabled (not "never")
+ *   custom     at least one enabled custom tool is defined
+ *   image      image_generate enabled AND an engine is configured
+ *              (ComfyUI URL or a cloud provider)
+ * "ask" policy still counts: bridge jobs are owner-authorized and run
+ * ask-policy tools without interactive approval (see bridge notes).
+ */
+const CAPABILITY_ORDER = ["chat", "browser", "screenshot", "code", "custom", "image"];
+const JOB_TYPE_CAPABILITY = { chat: "chat", browser: "browser", screenshot: "screenshot", code: "code", custom: "custom", image: "image" };
+const DECLARATION_REFRESH_MS = 60_000;
+let declarationCache = { at: 0, localModels: [], ollamaOnline: false };
+let browserAvailabilityCache = null;
+function browserAvailable() {
+  if (browserDriverOverride) return true;
+  if (process.env.BROWSER_WS_ENDPOINT) return true;
+  if (browserAvailabilityCache === null) {
+    browserAvailabilityCache = ["playwright", "playwright-core"].some((name) => {
+      try { require.resolve(name); return true; } catch { return false; }
+    });
+  }
+  return browserAvailabilityCache;
+}
+const isEmbeddingModel = (name) => /embed|nomic|bge[-_]|mxbai|all-minilm/i.test(String(name));
+function toolUsableForBridge(toolId) {
+  const setting = toolSetting(toolId);
+  return setting.enabled && setting.policy !== "never";
+}
+function nodeCapabilities({ localModels = declarationCache.localModels, cloudProviders = db.providers, browser = browserAvailable() } = {}) {
+  const hasChatModel = localModels.some((name) => !isEmbeddingModel(name)) || cloudProviders.length > 0;
+  const hasImageEngine = Boolean(db.settings.comfyUrl || process.env.COMFYUI_URL || cloudProviders.length);
+  const available = {
+    chat: hasChatModel,
+    browser: browser && toolUsableForBridge("browser_open"),
+    screenshot: browser && toolUsableForBridge("browser_screenshot"),
+    code: toolUsableForBridge("sandbox_run"),
+    custom: db.customTools.some((t) => t.enabled !== false && toolUsableForBridge(`custom:${t.id}`)),
+    image: hasImageEngine && toolUsableForBridge("image_generate")
+  };
+  return CAPABILITY_ORDER.filter((capability) => available[capability]);
+}
+function buildDeclaration(identity = NODE_IDENTITY) {
+  const localModels = [...declarationCache.localModels];
+  const cloudModels = db.providers.map((p) => ({ providerId: p.id, providerName: p.name, model: p.model }));
+  return {
+    nodeId: identity.id, name: identity.name, kind: identity.kind,
+    models: [...new Set([...localModels, ...cloudModels.map((c) => c.model)])],
+    capabilities: nodeCapabilities({ localModels }),
+    // Internal detail for routing/model selection; stripped from the
+    // heartbeat body by publicDeclaration().
+    localModels, cloudModels, ollamaOnline: declarationCache.ollamaOnline,
+    declaredAt: declarationCache.at ? new Date(declarationCache.at).toISOString() : null
+  };
+}
+const publicDeclaration = (declaration) => ({
+  nodeId: declaration.nodeId, name: declaration.name, kind: declaration.kind,
+  models: declaration.models, capabilities: declaration.capabilities
+});
+async function refreshDeclaration(identity = NODE_IDENTITY, { force = false, maxAgeMs = DECLARATION_REFRESH_MS } = {}) {
+  if (force || Date.now() - declarationCache.at >= maxAgeMs) {
+    const state = await ollamaModels();
+    declarationCache = { at: Date.now(), localModels: state.models.map((m) => m.name), ollamaOnline: state.online };
+  }
+  return buildDeclaration(identity);
+}
+
+// ---------- model selection heuristics (v3.3) ----------
+/**
+ * Simple, documented heuristics — no benchmark claims:
+ * 1. Requested model wins when present/installed (local name, cloud
+ *    provider model name, or explicit local:/cloud:<providerId> target).
+ * 2. Otherwise the best LOCAL model for the job kind:
+ *    - code jobs: coder models first (name contains coder/code/
+ *      starcoder), larger parameter size preferred, then larger qwen,
+ *      then largest general model.
+ *    - screenshot jobs that need a model: vision models first (name
+ *      contains vl/vision/llava/moondream/minicpm-v/gemma3), largest
+ *      first, then largest general model.
+ *    - chat/browser/custom: larger qwen general models first, then
+ *      largest general model; coder/vision models are deprioritised
+ *      but still usable when nothing else exists.
+ *    Parameter size is parsed from the name (qwen3:14b -> 14,
+ *    llama3.1:8b -> 8; unknown size counts as 0). Embedding models
+ *    are never picked for chat. Ties break by name for determinism.
+ * 3. No usable local model: first configured cloud provider.
+ * 4. Nothing at all: target "auto", modelUsed null (execution then
+ *    reports the honest NO_MODEL error; chat capability is not
+ *    declared in that state, so fleet routing should not send it).
+ */
+function modelSizeB(name) {
+  const matches = [...String(name).toLowerCase().matchAll(/(\d+(?:\.\d+)?)\s*b\b/g)];
+  return matches.length ? Number(matches[matches.length - 1][1]) : 0;
+}
+const isCoderModel = (name) => /coder|starcoder|deepseek-coder|code[-_:]/i.test(String(name));
+const isVisionModel = (name) => /(?:^|[-_:0-9.])vl(?:$|[-_:])|vision|llava|moondream|minicpm-v|gemma3/i.test(String(name));
+function scoreLocalModel(name, jobKind) {
+  const size = modelSizeB(name);
+  const qwen = /qwen/i.test(name) ? 1 : 0;
+  if (jobKind === "code") return (isCoderModel(name) ? 1000 : 0) + qwen * 100 + size;
+  if (jobKind === "screenshot") return (isVisionModel(name) ? 1000 : 0) + size + qwen;
+  return qwen * 100 + size - (isCoderModel(name) ? 50 : 0) - (isVisionModel(name) ? 50 : 0);
+}
+function bestLocalModel(localModels, jobKind) {
+  const usable = localModels.filter((name) => !isEmbeddingModel(name));
+  if (!usable.length) return null;
+  return [...usable].sort((a, b) =>
+    scoreLocalModel(b, jobKind) - scoreLocalModel(a, jobKind) || a.localeCompare(b))[0];
+}
+function requestedModelOf(job) {
+  const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
+  for (const raw of [payload.target, payload.model, job?.model, job?.target]) {
+    const value = String(raw ?? "").trim();
+    if (value && value !== "auto") return value;
+  }
+  return null;
+}
+function selectModelForJob(job, declaration) {
+  const type = String(job?.type || "chat").toLowerCase();
+  const requested = requestedModelOf(job);
+  if (requested) {
+    if (requested.startsWith("local:")) {
+      const name = requested.slice(6);
+      if (declaration.localModels.includes(name) && !isEmbeddingModel(name))
+        return { target: requested, modelUsed: name, source: "requested" };
+    } else if (requested.startsWith("cloud:")) {
+      const provider = declaration.cloudModels.find((c) => c.providerId === requested.slice(6));
+      if (provider) return { target: requested, modelUsed: provider.model, source: "requested" };
+    } else if (declaration.localModels.includes(requested) && !isEmbeddingModel(requested)) {
+      return { target: `local:${requested}`, modelUsed: requested, source: "requested" };
+    } else {
+      const provider = declaration.cloudModels.find((c) => c.model === requested);
+      if (provider) return { target: `cloud:${provider.providerId}`, modelUsed: provider.model, source: "requested" };
+    }
+    // Requested model not present: fall through to best-available.
+  }
+  const local = bestLocalModel(declaration.localModels, type);
+  if (local) return { target: `local:${local}`, modelUsed: local, source: requested ? "fallback" : "best-local" };
+  const provider = declaration.cloudModels[0];
+  if (provider) return { target: `cloud:${provider.providerId}`, modelUsed: provider.model, source: requested ? "fallback" : "best-cloud" };
+  return { target: "auto", modelUsed: null, source: "none" };
+}
+function deriveModelUsed(target) {
+  if (!target) return null;
+  if (target.startsWith("local:")) return target.slice(6);
+  if (target.startsWith("cloud:")) return db.providers.find((p) => p.id === target.slice(6))?.model || null;
+  return null;
+}
+
+// ---------- job routing double-check (v3.3) ----------
+/**
+ * The Worker enforces routing, but the Node double-checks every claimed
+ * job before executing (defense in depth — a misrouted job must never
+ * run on the wrong machine):
+ * - job routed to another nodeId (job.nodeId / targetNodeId, or the
+ *   same inside payload)                     -> not-for-this-node
+ * - explicit capability (job/payload.capability) or the capability
+ *   implied by the job type is not declared  -> not-for-this-node
+ *   (unknown job types pass through so execution reports the honest
+ *   "unknown type" error instead of bouncing between nodes)
+ * - UNROUTED job that needs a model and requests one this node does
+ *   not declare                              -> not-for-this-node
+ *   (another node declared that model; let it take the job)
+ * - job ROUTED to this node requesting a missing model still runs,
+ *   with the best-available fallback model (explicit routing wins).
+ * Direct-tool jobs (screenshot URL, code command, named custom tool,
+ * image prompt) need no chat model, so a stray model field on them
+ * never causes a mismatch.
+ */
+function jobNeedsModel(job) {
+  const type = String(job?.type || "chat").toLowerCase();
+  const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
+  const text = bridgePayloadText(job?.payload);
+  switch (type) {
+    case "chat": return true;
+    case "browser": return !(payload.url && (payload.action === "click" || payload.action === "type" || !text));
+    case "screenshot": return !payload.url;
+    case "code": return !payload.command;
+    case "custom": return !(payload.toolId || payload.tool || payload.toolName || payload.name);
+    default: return false; // image + unknown types need no chat model
+  }
+}
+function evaluateJobForNode(job, declaration) {
+  const payload = job?.payload && typeof job.payload === "object" ? job.payload : {};
+  const routedTo = slugifyNodeId(job?.nodeId || job?.targetNodeId || payload.nodeId || payload.targetNodeId);
+  const type = String(job?.type || "chat").toLowerCase();
+  const selection = selectModelForJob(job, declaration);
+  const mismatch = (detail) => ({ ok: false, reason: "not-for-this-node", detail, selection });
+  if (routedTo && routedTo !== declaration.nodeId)
+    return mismatch(`job is routed to node "${routedTo}", this node is "${declaration.nodeId}"`);
+  const capability = String(job?.capability || payload.capability || JOB_TYPE_CAPABILITY[type] || "").toLowerCase();
+  if (capability && !declaration.capabilities.includes(capability))
+    return mismatch(`capability "${capability}" is not declared by this node (declared: ${declaration.capabilities.join(", ") || "none"})`);
+  const requested = requestedModelOf(job);
+  if (!routedTo && requested && jobNeedsModel(job) && selection.source !== "requested")
+    return mismatch(`requested model "${requested}" is not declared by this node (declared: ${declaration.models.join(", ") || "none"})`);
+  return { ok: true, routedTo: routedTo || null, capability: capability || null, selection };
+}
+
+// ---------- wake bridge (Cloudflare Worker -> Node agent loop) ----------
+/**
+ * Optional bridge to the always-on Worker. When WORKER_URL and
+ * NODE_PAIRING_SECRET are set, this Node polls the Worker for jobs the
+ * Worker queued while the machine was asleep/paused, executes them with
+ * the existing chat/tools engine as the owner, and reports results back.
+ *
+ * Contract (all requests carry header `x-node-secret: <pairing secret>`):
+ *   GET  {WORKER_URL}/api/node/claim     -> 204, {job:null}, or a job
+ *        {id, type, payload, nodeId?, model?, capability?}
+ *        (bare or wrapped as {job:{...}})
+ *        type: chat | browser | screenshot | code | custom | image
+ *   POST {WORKER_URL}/api/node/heartbeat {status, version, at, lastJobAt,
+ *        nodeId, name, kind, models, capabilities}  (fleet declaration)
+ *   POST {WORKER_URL}/api/node/result    {id, status:"done", result,
+ *        nodeId, modelUsed} | {id, status:"error", error, nodeId,
+ *        modelUsed, reason?}
+ *   POST {WORKER_URL}/api/node/release   {id, nodeId,
+ *        reason:"not-for-this-node", detail} — only for a claimed job
+ *        this Node double-checked and must not execute (wrong node /
+ *        undeclared capability / undeclared requested model). If the
+ *        Worker does not support release (non-2xx), the Node reports
+ *        the job failed with reason "not-for-this-node" instead and
+ *        never executes it either way.
+ * Every request also carries header `x-node-id: <NODE_ID>` (v3.3) so
+ * the Worker can route claims to this node or to unrouted jobs whose
+ * model/capability this node declared. The Worker enforces routing;
+ * the Node double-checks (evaluateJobForNode) before executing.
+ *
+ * Idle stop (no keepalive): after NODE_IDLE_STOP_MINUTES (default 10)
+ * with no jobs, polling stops completely so the host (e.g. InstaBox)
+ * can auto-pause the machine. Nothing in here pings anything to stay
+ * awake. If INSTABOX_API_KEY + INSTABOX_MACHINE_ID are also set, one
+ * best-effort suspend call is made after the idle stop.
+ *
+ * Trust model: a claimed job is owner-authorized (it could only be
+ * queued for a node presenting the pairing secret), so "ask"-policy
+ * tools run without an interactive approval for bridge jobs only.
+ * Tools that are disabled or set to "never" are still refused.
+ * Secret values are never logged or returned by the status API.
+ */
+const bridge = {
+  configured: false, running: false, stoppedReason: null, // "idle" | "manual" | null
+  idleStopMinutes: 10, startedAt: null, idleStoppedAt: null, idleDeadlineAt: null,
+  lastPollAt: null, lastPollStatus: null, lastHeartbeatAt: null,
+  lastJobAt: null, lastJob: null, // {id, type, status, at}
+  jobsCompleted: 0, jobsFailed: 0, jobsSkipped: 0, lastError: null,
+  suspend: null // {attempted, ok, status?, error?, at}
+};
+let bridgeRuntime = null;
+
+function bridgeIdleMinutes() {
+  // Default 10 (auto-pausing machines like InstaBox). 0 / "never" /
+  // "off" = never idle-stop, for always-on fleet nodes (Proxmox,
+  // Oracle, VPS) that must keep claiming jobs indefinitely.
+  const raw = String(process.env.NODE_IDLE_STOP_MINUTES ?? "").trim().toLowerCase();
+  if (raw === "0" || raw === "never" || raw === "off") return 0;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 10;
+  return Math.min(parsed, 24 * 60);
+}
+const idleDeadlineIso = (cfg, sinceMs) =>
+  Number.isFinite(cfg.idleStopMs) ? new Date(sinceMs + cfg.idleStopMs).toISOString() : null;
+function bridgeConfig(overrides = {}) {
+  const workerUrl = String(overrides.workerUrl ?? process.env.WORKER_URL ?? "").trim().replace(/\/$/, "");
+  const secret = String(overrides.secret ?? process.env.NODE_PAIRING_SECRET ?? "");
+  const idleStopMinutes = overrides.idleStopMs ? overrides.idleStopMs / 60000
+    : overrides.idleStopMinutes !== undefined ? overrides.idleStopMinutes
+    : bridgeIdleMinutes();
+  const identity = overrides.identity || (overrides.nodeId || overrides.nodeName || overrides.nodeKind
+    ? {
+        id: slugifyNodeId(overrides.nodeId) || NODE_IDENTITY.id,
+        name: String(overrides.nodeName || "").trim().slice(0, 80) || slugifyNodeId(overrides.nodeId) || NODE_IDENTITY.name,
+        kind: normalizeNodeKind(overrides.nodeKind || NODE_IDENTITY.kind),
+        idSource: "override"
+      }
+    : NODE_IDENTITY);
+  return {
+    workerUrl, secret, identity,
+    declarationRefreshMs: overrides.declarationRefreshMs ?? DECLARATION_REFRESH_MS,
+    idleStopMs: overrides.idleStopMs ?? (idleStopMinutes === 0 ? Infinity : idleStopMinutes * 60000),
+    idleStopMinutes,
+    pollInitialMs: overrides.pollInitialMs ?? 5000,
+    pollMaxMs: overrides.pollMaxMs ?? 60000,
+    heartbeatMs: overrides.heartbeatMs ?? 60000,
+    instaboxApiKey: String(overrides.instaboxApiKey ?? process.env.INSTABOX_API_KEY ?? ""),
+    instaboxMachineId: String(overrides.instaboxMachineId ?? process.env.INSTABOX_MACHINE_ID ?? ""),
+    instaboxBaseUrl: String(overrides.instaboxBaseUrl ?? "https://api.instabox.sh").replace(/\/$/, ""),
+    fetchImpl: overrides.fetchImpl || fetch,
+    executeJob: overrides.executeJob || executeBridgeJob,
+    log: overrides.log || ((...args) => console.log(...args)),
+    warn: overrides.warn || ((...args) => console.warn(...args))
+  };
+}
+function bridgeStatus() {
+  const envSet = {
+    WORKER_URL: Boolean(process.env.WORKER_URL || bridgeRuntime?.config.workerUrl),
+    NODE_PAIRING_SECRET: Boolean(process.env.NODE_PAIRING_SECRET || bridgeRuntime?.config.secret),
+    NODE_ID: Boolean(process.env.NODE_ID),
+    NODE_NAME: Boolean(process.env.NODE_NAME),
+    NODE_KIND: Boolean(process.env.NODE_KIND),
+    NODE_IDLE_STOP_MINUTES: Boolean(process.env.NODE_IDLE_STOP_MINUTES),
+    INSTABOX_API_KEY: Boolean(process.env.INSTABOX_API_KEY || bridgeRuntime?.config.instaboxApiKey),
+    INSTABOX_MACHINE_ID: Boolean(process.env.INSTABOX_MACHINE_ID || bridgeRuntime?.config.instaboxMachineId)
+  };
+  const identity = bridgeRuntime?.config.identity || NODE_IDENTITY;
+  const declaration = buildDeclaration(identity);
+  return {
+    ...bridge,
+    // Node identity + last declaration snapshot (no secrets, ever).
+    identity: publicNodeIdentity(identity),
+    declaredModels: declaration.models,
+    capabilities: declaration.capabilities,
+    declaredAt: declaration.declaredAt,
+    configured: envSet.WORKER_URL && envSet.NODE_PAIRING_SECRET,
+    instaboxConfigured: envSet.INSTABOX_API_KEY && envSet.INSTABOX_MACHINE_ID,
+    idleStopMinutes: bridgeRuntime ? bridge.idleStopMinutes : bridgeIdleMinutes(),
+    env: envSet // names + set/not-set only, never values
+  };
+}
+function bridgeWorkerFetch(cfg, pathname, options = {}) {
+  return cfg.fetchImpl(`${cfg.workerUrl}${pathname}`, {
+    method: options.method || "GET",
+    headers: {
+      "x-node-secret": cfg.secret,
+      "x-node-id": cfg.identity.id,
+      ...(options.body !== undefined ? { "Content-Type": "application/json" } : {})
+    },
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    signal: AbortSignal.timeout(options.timeoutMs || 30000)
+  });
+}
+async function bridgeHeartbeat(cfg, status) {
+  try {
+    // Declaration rides every heartbeat; the model list behind it is
+    // refreshed from Ollama at most every declarationRefreshMs (60s).
+    const declaration = await refreshDeclaration(cfg.identity, { maxAgeMs: cfg.declarationRefreshMs });
+    const res = await bridgeWorkerFetch(cfg, "/api/node/heartbeat", {
+      method: "POST", timeoutMs: 10000,
+      body: {
+        status, version: VERSION, at: now(), lastJobAt: bridge.lastJobAt,
+        ...publicDeclaration(declaration)
+      }
+    });
+    if (res.ok) { bridge.lastHeartbeatAt = now(); if (bridgeRuntime) bridgeRuntime.lastHeartbeatMs = Date.now(); }
+    return res.ok;
+  } catch { return false; } // heartbeat is best-effort; claim/result are the real signals
+}
+async function bridgeReportResult(cfg, body) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await bridgeWorkerFetch(cfg, "/api/node/result", { method: "POST", body, timeoutMs: 30000 });
+      if (res.ok) return true;
+      lastError = new Error(`Worker result report failed (${res.status}).`);
+    } catch (e) { lastError = e; }
+    if (attempt < 2) await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+  }
+  cfg.warn(`[personalai] bridge: could not report result for job ${body.id}: ${lastError?.message} (Worker may re-queue it after its lease expires)`);
+  return false;
+}
+async function bridgeReleaseJob(cfg, job, verdict) {
+  // Politely hand a mismatched job back so the Worker can re-queue it
+  // for the right node. Older Workers without a release endpoint
+  // answer non-2xx (or the call fails): then report the job failed
+  // with reason "not-for-this-node" instead. Either way the job is
+  // NEVER executed on this node.
+  const body = { id: job.id, nodeId: cfg.identity.id, reason: "not-for-this-node", detail: verdict.detail };
+  try {
+    const res = await bridgeWorkerFetch(cfg, "/api/node/release", { method: "POST", body, timeoutMs: 15000 });
+    if (res.ok) return "released";
+  } catch { /* fall through to failed-result report */ }
+  await bridgeReportResult(cfg, {
+    id: job.id, status: "error", reason: "not-for-this-node",
+    error: `not-for-this-node: ${verdict.detail}`,
+    nodeId: cfg.identity.id, modelUsed: null
+  });
+  return "reported-failed";
+}
+
+// ----- job execution: reuse runChat / executeTool -----
+function bridgeOwner() {
+  return db.users.find((u) => u.role === "owner") || db.users.find((u) => u.role === "admin") || null;
+}
+function bridgePayloadText(payload) {
+  if (typeof payload === "string") return payload;
+  if (!payload || typeof payload !== "object") return "";
+  return String(payload.message || payload.prompt || payload.text || payload.task || payload.instruction || "");
+}
+function bridgeTarget(payload) {
+  if (!payload || typeof payload !== "object") return "auto";
+  if (payload.target) return String(payload.target);
+  if (payload.model) {
+    const model = String(payload.model);
+    return /^(local:|cloud:|auto$)/.test(model) ? model : `local:${model}`;
+  }
+  return "auto";
+}
+async function bridgeDirectTool(user, toolId, args) {
+  const setting = toolSetting(toolId);
+  if (!setting.enabled || setting.policy === "never")
+    throw new Error(`Tool ${toolId} is disabled by policy in Node Settings.`);
+  return executeTool(user, toolId, args || {});
+}
+function bridgeAttachScreenshot(result) {
+  // The Worker cannot fetch /api/images/... from a paused/private Node,
+  // so inline small screenshots as base64 for delivery (e.g. Telegram).
+  try {
+    const match = /^\/api\/images\/([\w-]+)\/file$/.exec(result?.screenshot || "");
+    if (!match) return result;
+    const record = db.images.find((i) => i.id === match[1]);
+    if (!record) return result;
+    const file = path.join(DATA_DIR, "images", path.basename(record.file));
+    const stat = fs.statSync(file);
+    if (stat.size > 2_500_000) return { ...result, screenshotNote: "Screenshot saved in Node Images (too large to inline)." };
+    return { ...result, screenshotBase64: fs.readFileSync(file).toString("base64"), screenshotMime: "image/png" };
+  } catch { return result; }
+}
+async function bridgeChat(user, message, payload, title, selection) {
+  const result = await runChat(user, {
+    message, target: selection?.target || bridgeTarget(payload), autoApproveTools: true, title
+  });
+  if (result.pendingApproval) throw new Error("Tool approval is required in the Node UI for this job.");
+  return {
+    reply: result.reply, toolsUsed: result.toolsUsed, target: result.target,
+    // Truthful model actually used (selection may have fallen back).
+    modelUsed: deriveModelUsed(result.target) ?? selection?.modelUsed ?? null,
+    conversationId: result.conversation.id
+  };
+}
+function bridgeAttachImage(result) {
+  // Same inlining as screenshots, for generated images: the Worker
+  // cannot fetch /api/images/... from a paused/private Node.
+  try {
+    const match = /^\/api\/images\/([\w-]+)\/file$/.exec(result?.image || "");
+    if (!match) return result;
+    const record = db.images.find((i) => i.id === match[1]);
+    if (!record) return result;
+    const file = path.join(DATA_DIR, "images", path.basename(record.file));
+    if (fs.statSync(file).size > 2_500_000)
+      return { ...result, imageNote: "Image saved in Node Images (too large to inline)." };
+    return { ...result, imageBase64: fs.readFileSync(file).toString("base64"), imageMime: "image/png" };
+  } catch { return result; }
+}
+async function executeBridgeJob(job, context = {}) {
+  const identity = context.identity || NODE_IDENTITY;
+  // Defense in depth: even when called directly (not via the poll
+  // loop, which checks first), a mismatched job is never executed.
+  const declaration = context.declaration || await refreshDeclaration(identity);
+  const verdict = context.verdict || evaluateJobForNode(job, declaration);
+  if (!verdict.ok) {
+    const error = new Error(`not-for-this-node: ${verdict.detail}`);
+    error.code = "NOT_FOR_THIS_NODE";
+    error.reason = "not-for-this-node";
+    throw error;
+  }
+  const selection = verdict.selection;
+  const user = bridgeOwner();
+  if (!user) throw new Error("Node setup is not complete yet (no owner account). Open the Node UI and finish first setup.");
+  const type = String(job.type || "chat").toLowerCase();
+  const payload = job.payload ?? {};
+  const text = bridgePayloadText(payload);
+  const obj = payload && typeof payload === "object" ? payload : {};
+  audit(user.email, "bridge.job", `${type}:${job.id}`);
+  const finish = async (pending) => {
+    const result = await pending;
+    return result && typeof result === "object" && !Array.isArray(result)
+      ? { ...result, modelUsed: result.modelUsed ?? (jobNeedsModel(job) ? selection.modelUsed : null), nodeId: identity.id }
+      : result;
+  };
+  switch (type) {
+    case "chat": {
+      if (!text) throw new Error("chat job payload needs message/prompt/text.");
+      return finish(bridgeChat(user, text, obj, `🌉 Bridge: ${text.slice(0, 50)}`, selection));
+    }
+    case "browser": {
+      if (obj.url && obj.action === "click")
+        return finish(bridgeAttachScreenshot(await bridgeDirectTool(user, "browser_click", { url: obj.url, selector: obj.selector, screenshot: Boolean(obj.screenshot) })));
+      if (obj.url && obj.action === "type")
+        return finish(bridgeAttachScreenshot(await bridgeDirectTool(user, "browser_type", { url: obj.url, selector: obj.selector, text: obj.text || "", submit: Boolean(obj.submit), screenshot: Boolean(obj.screenshot) })));
+      if (obj.url && !text)
+        return finish(bridgeAttachScreenshot(await bridgeDirectTool(user, "browser_open", { url: obj.url, screenshot: Boolean(obj.screenshot) })));
+      if (!text && !obj.url) throw new Error("browser job payload needs url and/or message.");
+      const hint = obj.url
+        ? `Use the browser_open tool on ${obj.url}, then answer this task from the page content:\n\n${text}`
+        : `Use the browser tools (browser_open/browser_screenshot) and web_search as needed for this task:\n\n${text}`;
+      return finish(bridgeChat(user, hint, obj, `🌉 Bridge browser: ${(text || obj.url).slice(0, 50)}`, selection));
+    }
+    case "screenshot": {
+      if (obj.url) return finish(bridgeAttachScreenshot(await bridgeDirectTool(user, "browser_screenshot", { url: obj.url })));
+      if (!text) throw new Error("screenshot job payload needs url or message.");
+      return finish(bridgeChat(user, `Use the browser_screenshot tool for this request and describe what you see:\n\n${text}`, obj, "🌉 Bridge screenshot", selection));
+    }
+    case "code": {
+      if (obj.command) return finish(bridgeDirectTool(user, "sandbox_run", { command: String(obj.command) }));
+      if (!text && !obj.code) throw new Error("code job payload needs command, code, or message.");
+      const hint = obj.code
+        ? `Run this ${obj.language || ""} code in the coding sandbox (file_write + sandbox_run) and report the output:\n\n\`\`\`\n${obj.code}\n\`\`\`\n\n${text}`
+        : `Use the coding sandbox tools (file_list/file_read/file_write/sandbox_run/git_info) for this task and report what you did:\n\n${text}`;
+      return finish(bridgeChat(user, hint, obj, `🌉 Bridge code: ${(text || "run code").slice(0, 50)}`, selection));
+    }
+    case "custom": {
+      const wanted = obj.toolId || obj.tool || obj.toolName || obj.name;
+      if (wanted) {
+        let toolId = String(wanted);
+        if (!toolId.startsWith("custom:")) {
+          const tool = db.customTools.find((t) => t.id === toolId || t.name === toolId);
+          if (!tool) throw new Error(`Custom tool not found on this Node: ${toolId}`);
+          toolId = `custom:${tool.id}`;
+        }
+        return finish(bridgeDirectTool(user, toolId, obj.args || obj.input || {}));
+      }
+      if (!text) throw new Error("custom job payload needs tool/toolId or message.");
+      const names = db.customTools.filter((t) => t.enabled !== false).map((t) => t.name).join(", ") || "(none defined)";
+      return finish(bridgeChat(user, `Use the most suitable custom tool for this task. Available custom tools: ${names}.\n\n${text}`, obj, "🌉 Bridge custom tool", selection));
+    }
+    case "image": {
+      const prompt = obj.prompt || text;
+      if (!prompt) throw new Error("image job payload needs prompt/message.");
+      return finish(bridgeAttachImage(await bridgeDirectTool(user, "image_generate", { prompt: String(prompt) })));
+    }
+    default:
+      throw new Error(`Unknown bridge job type: ${type} (expected chat, browser, screenshot, code, custom or image).`);
+  }
+}
+
+// ----- poll loop with backoff + idle stop -----
+async function bridgeSuspendInstabox(cfg) {
+  if (!cfg.instaboxApiKey || !cfg.instaboxMachineId) return;
+  try {
+    const res = await cfg.fetchImpl(
+      `${cfg.instaboxBaseUrl}/v1/machines/${encodeURIComponent(cfg.instaboxMachineId)}/suspend`,
+      {
+        method: "POST",
+        headers: {
+          "X-API-Key": cfg.instaboxApiKey,
+          "Idempotency-Key": crypto.randomUUID(),
+          "Content-Type": "application/json"
+        },
+        body: "{}",
+        signal: AbortSignal.timeout(15000)
+      }
+    );
+    bridge.suspend = { attempted: true, ok: res.ok, status: res.status, at: now() };
+    cfg.log(`[personalai] bridge: InstaBox suspend ${res.ok ? "requested" : `failed (${res.status})`} — best-effort, machine auto-pause still applies.`);
+  } catch (e) {
+    bridge.suspend = { attempted: true, ok: false, error: e.message, at: now() };
+    cfg.warn(`[personalai] bridge: InstaBox suspend failed (${e.message}) — best-effort only, relying on auto-pause.`);
+  }
+}
+async function bridgeIdleStop(cfg, runtime) {
+  runtime.stop = true;
+  bridge.running = false;
+  bridge.stoppedReason = "idle";
+  bridge.idleStoppedAt = now();
+  bridge.idleDeadlineAt = null;
+  cfg.log(`[personalai] bridge idle for ${cfg.idleStopMinutes} min with no jobs — stopping polling so the machine can auto-pause. No keepalive is sent. Restart the app, or use Settings > Wake bridge > Restart polling, to poll again.`);
+  audit("system", "bridge.idle_stop", `${cfg.idleStopMinutes} min`);
+  saveDb();
+  await bridgeHeartbeat(cfg, "idle-stopping");
+  await bridgeSuspendInstabox(cfg);
+}
+function bridgeExtractJob(data) {
+  if (!data || typeof data !== "object") return null;
+  const job = data.job ?? data.claimed ?? data;
+  if (!job || typeof job !== "object" || (!job.id && !job.type)) return null;
+  return job;
+}
+async function bridgeLoop(cfg, runtime) {
+  let backoff = cfg.pollInitialMs;
+  runtime.idleSince = Date.now();
+  bridge.idleDeadlineAt = idleDeadlineIso(cfg, runtime.idleSince);
+  await bridgeHeartbeat(cfg, "online");
+  while (!runtime.stop) {
+    if (Date.now() - runtime.idleSince >= cfg.idleStopMs) {
+      await bridgeIdleStop(cfg, runtime);
+      break;
+    }
+    let job = null;
+    try {
+      bridge.lastPollAt = now();
+      const res = await bridgeWorkerFetch(cfg, "/api/node/claim", { timeoutMs: 30000 });
+      bridge.lastPollStatus = res.status;
+      if (res.status === 204) {
+        // no job waiting
+      } else {
+        const data = await res.json().catch(() => null);
+        if (!res.ok) throw new Error(`Worker claim failed (${res.status})${res.status === 401 || res.status === 403 ? " — check NODE_PAIRING_SECRET matches the Worker" : ""}.`);
+        job = bridgeExtractJob(data);
+      }
+      bridge.lastError = null;
+    } catch (e) {
+      bridge.lastError = e.message;
+      cfg.warn(`[personalai] bridge poll error: ${e.message} (retrying with backoff)`);
+    }
+    if (runtime.stop) break;
+    if (job) {
+      if (!job.id) {
+        cfg.warn("[personalai] bridge: claimed job has no id — ignoring it (cannot report a result).");
+      } else {
+        // Fleet double-check BEFORE executing: a job routed to another
+        // node, or needing an undeclared capability/model, is handed
+        // back (release, else failed/not-for-this-node), never run.
+        const declaration = await refreshDeclaration(cfg.identity, { maxAgeMs: cfg.declarationRefreshMs });
+        const verdict = evaluateJobForNode(job, declaration);
+        if (!verdict.ok) {
+          bridge.jobsSkipped += 1;
+          bridge.lastJob = { id: String(job.id), type: String(job.type || "chat"), status: "skipped-not-for-this-node", at: now() };
+          cfg.log(`[personalai] bridge job ${job.id} is not for this node (${verdict.detail}) — releasing without executing.`);
+          audit("system", "bridge.job_skipped", `${job.id}: ${verdict.detail}`);
+          saveDb();
+          await bridgeReleaseJob(cfg, job, verdict);
+          // Deliberately NO idle-clock reset and no immediate re-poll:
+          // repeated mismatched offers must not keep an auto-pausing
+          // machine awake. Fall through to the normal backoff sleep.
+        } else {
+          backoff = cfg.pollInitialMs;
+          bridge.lastJobAt = now();
+          bridge.lastJob = { id: String(job.id), type: String(job.type || "chat"), status: "running", at: now() };
+          cfg.log(`[personalai] bridge claimed job ${job.id} (${bridge.lastJob.type}) as node ${cfg.identity.id}`);
+          await bridgeHeartbeat(cfg, "busy");
+          try {
+            const result = await cfg.executeJob(job, { identity: cfg.identity, declaration, verdict });
+            bridge.jobsCompleted += 1;
+            bridge.lastJob = { ...bridge.lastJob, status: "done", at: now() };
+            await bridgeReportResult(cfg, {
+              id: job.id, status: "done", result: result ?? null,
+              nodeId: cfg.identity.id,
+              modelUsed: result?.modelUsed ?? (jobNeedsModel(job) ? verdict.selection.modelUsed : null)
+            });
+          } catch (e) {
+            bridge.jobsFailed += 1;
+            bridge.lastError = e.message;
+            bridge.lastJob = { ...bridge.lastJob, status: "error", at: now() };
+            cfg.warn(`[personalai] bridge job ${job.id} failed: ${e.message}`);
+            await bridgeReportResult(cfg, {
+              id: job.id, status: "error", error: e.message,
+              ...(e.reason ? { reason: e.reason } : {}),
+              nodeId: cfg.identity.id,
+              modelUsed: jobNeedsModel(job) ? verdict.selection.modelUsed : null
+            });
+          }
+          runtime.idleSince = Date.now();
+          bridge.idleDeadlineAt = idleDeadlineIso(cfg, runtime.idleSince);
+          await bridgeHeartbeat(cfg, "online");
+          continue; // poll again immediately — more jobs may be queued
+        }
+      }
+    }
+    if (Date.now() - runtime.lastHeartbeatMs >= cfg.heartbeatMs)
+      await bridgeHeartbeat(cfg, "online");
+    const idleRemaining = cfg.idleStopMs - (Date.now() - runtime.idleSince);
+    if (idleRemaining <= 0) continue; // loop top performs the idle stop
+    await runtime.sleep(Math.min(backoff, idleRemaining));
+    backoff = Math.min(backoff * 2, cfg.pollMaxMs); // 5s -> 10s -> 20s -> 40s -> 60s cap
+  }
+}
+function startBridge(overrides = {}) {
+  if (bridgeRuntime) return bridgeStatus();
+  const cfg = bridgeConfig(overrides);
+  if (!cfg.workerUrl || !cfg.secret) {
+    if (cfg.workerUrl || cfg.secret)
+      console.warn("[personalai] bridge not started: set BOTH WORKER_URL and NODE_PAIRING_SECRET (values are never logged).");
+    return bridgeStatus();
+  }
+  let parsed;
+  try { parsed = new URL(cfg.workerUrl); }
+  catch { console.warn("[personalai] bridge not started: WORKER_URL is not a valid URL."); return bridgeStatus(); }
+  if (parsed.protocol === "http:" && !["localhost", "127.0.0.1", "::1"].includes(parsed.hostname))
+    console.warn("[personalai] bridge WARNING: WORKER_URL is plain http — the pairing secret would travel unencrypted. Use https.");
+  const runtime = {
+    config: cfg, stop: false, wake: null, lastHeartbeatMs: 0, idleSince: Date.now(),
+    sleep(ms) {
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => { runtime.wake = null; resolve(); }, ms);
+        timer.unref?.();
+        runtime.wake = () => { clearTimeout(timer); runtime.wake = null; resolve(); };
+      });
+    }
+  };
+  bridgeRuntime = runtime;
+  bridge.configured = true;
+  bridge.running = true;
+  bridge.stoppedReason = null;
+  bridge.idleStoppedAt = null;
+  bridge.suspend = null;
+  bridge.lastError = null;
+  bridge.idleStopMinutes = cfg.idleStopMinutes;
+  bridge.startedAt = now();
+  cfg.log(`[personalai] wake bridge polling Worker for jobs as node ${cfg.identity.id} (${cfg.identity.kind}; ${cfg.idleStopMinutes === 0 ? "never idle-stops (always-on node)" : `idle stop after ${cfg.idleStopMinutes} min with no jobs`}${cfg.instaboxApiKey && cfg.instaboxMachineId ? ", InstaBox suspend on idle" : ""}).`);
+  runtime.loopPromise = bridgeLoop(cfg, runtime)
+    .catch((e) => cfg.warn(`[personalai] bridge loop ended with error: ${e.message}`))
+    .finally(() => {
+      if (bridgeRuntime === runtime) bridgeRuntime = null;
+      bridge.running = false;
+    });
+  return bridgeStatus();
+}
+async function stopBridge() {
+  const runtime = bridgeRuntime;
+  if (!runtime) return bridgeStatus();
+  runtime.stop = true;
+  if (!bridge.stoppedReason) bridge.stoppedReason = "manual";
+  runtime.wake?.();
+  await runtime.loopPromise?.catch(() => {});
+  return bridgeStatus();
+}
+async function restartBridge() {
+  if (bridgeRuntime && !bridgeRuntime.stop) {
+    // Already polling: user-initiated idle-clock reset from Settings.
+    bridgeRuntime.idleSince = Date.now();
+    bridge.idleDeadlineAt = idleDeadlineIso(bridgeRuntime.config, bridgeRuntime.idleSince);
+    return bridgeStatus();
+  }
+  if (bridgeRuntime) await stopBridge(); // idle-stop still finishing (heartbeat/suspend)
+  return startBridge();
+}
+
 // ---------- routes ----------
 const INDEX_HTML = () => fs.readFileSync(path.join(__dirname, "..", "public", "index.html"), "utf8");
 const STARTER_PERSONAS = [
@@ -975,7 +1772,8 @@ async function handle(req, res) {
       return send(res, 200, {
         version: VERSION, setupRequired: db.users.length === 0, aiName: db.settings.aiName,
         ollamaOnline: state.online, localModels: state.models.length,
-        cloudProviders: db.providers.length, hasModel: state.models.length > 0 || db.providers.length > 0
+        cloudProviders: db.providers.length, hasModel: state.models.length > 0 || db.providers.length > 0,
+        bridge: { configured: bridgeStatus().configured, running: bridge.running, stoppedReason: bridge.stoppedReason }
       });
     }
     if (route === "POST /api/setup") {
@@ -1017,9 +1815,9 @@ async function handle(req, res) {
     }
     if (route === "GET /api/me") {
       if (!requireAuth()) return;
-      return send(res, 200, { user: publicUser(user), workspace: db.workspaces.find((w) => w.id === user.workspaceId) || null, settings: db.settings });
+      return send(res, 200, { user: publicUser(user), workspace: db.workspaces.find((w) => w.id === user.workspaceId) || null, settings: db.settings, node: publicNodeIdentity() });
     }
-    if (route === "GET /api/settings") { if (!requireAuth()) return; return send(res, 200, { settings: db.settings }); }
+    if (route === "GET /api/settings") { if (!requireAuth()) return; return send(res, 200, { settings: db.settings, node: publicNodeIdentity() }); }
     if (route === "PUT /api/settings") {
       if (!requireAdmin()) return;
       const body = await readBody(req);
@@ -1029,6 +1827,18 @@ async function handle(req, res) {
       audit(user.email, "settings.updated", Object.keys(body).join(","));
       saveDb();
       return send(res, 200, { settings: db.settings });
+    }
+    // wake bridge status (env names + set/not-set only, never values)
+    if (route === "GET /api/bridge/status") {
+      if (!requireAdmin()) return;
+      return send(res, 200, { bridge: bridgeStatus() });
+    }
+    if (route === "POST /api/bridge/restart") {
+      if (!requireAdmin()) return;
+      const status = await restartBridge();
+      audit(user.email, "bridge.restart", status.running ? "polling" : "not configured");
+      saveDb();
+      return send(res, 200, { bridge: status });
     }
     // encrypted named secrets for custom tools/connectors (values never returned)
     if (route === "GET /api/secrets") {
@@ -1117,6 +1927,7 @@ async function handle(req, res) {
       const { name } = await readBody(req);
       const r = await fetch(`${OLLAMA_URL}/api/delete`, { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }), signal: AbortSignal.timeout(30000) });
       if (!r.ok) return fail(res, 502, "OLLAMA_ERROR", `Ollama delete failed (${r.status}).`);
+      declarationCache.at = 0; // re-declare models on next heartbeat
       audit(user.email, "model.deleted", name); saveDb();
       return send(res, 200, { ok: true });
     }
@@ -1522,9 +2333,24 @@ function makeZip(files) {
 
 function createServer() {
   startCron();
+  startBridge(); // no-op unless WORKER_URL + NODE_PAIRING_SECRET are set
   return http.createServer((req, res) => { void handle(req, res); });
 }
 if (require.main === module) {
-  createServer().listen(PORT, HOST, () => console.log(`[personalai] v${VERSION} listening on ${HOST}:${PORT} (data: ${DATA_DIR}, ollama: ${OLLAMA_URL})`));
+  createServer().listen(PORT, HOST, () => console.log(`[personalai] v${VERSION} listening on ${HOST}:${PORT} (node: ${NODE_IDENTITY.id} [${NODE_IDENTITY.kind}], data: ${DATA_DIR}, ollama: ${OLLAMA_URL})`));
 }
-module.exports = { createServer, VERSION, _setBrowserDriver: (fn) => { browserDriverOverride = fn; }, _db: () => db };
+module.exports = {
+  createServer, VERSION,
+  _setBrowserDriver: (fn) => { browserDriverOverride = fn; },
+  _db: () => db, _startBridge: startBridge, _stopBridge: stopBridge,
+  _bridgeStatus: bridgeStatus, _executeBridgeJob: executeBridgeJob,
+  // v3.3 fleet identity/declaration (test hooks)
+  _nodeIdentity: () => publicNodeIdentity(),
+  _loadNodeIdentity: loadNodeIdentity, _slugifyNodeId: slugifyNodeId,
+  _normalizeNodeKind: normalizeNodeKind, _nodeCapabilities: nodeCapabilities,
+  _buildDeclaration: buildDeclaration, _refreshDeclaration: refreshDeclaration,
+  _selectModelForJob: selectModelForJob, _evaluateJobForNode: evaluateJobForNode,
+  _bestLocalModel: bestLocalModel, _modelSizeB: modelSizeB,
+  _invalidateDeclarationCache: () => { declarationCache.at = 0; },
+  _bridgeIdleMinutes: bridgeIdleMinutes
+};

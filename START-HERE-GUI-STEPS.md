@@ -1,4 +1,4 @@
-# PersonalAI Node v3.1 — Full VM Edition · Start Here
+# PersonalAI Node v3.3 — Full VM Edition · Start Here
 
 More than a chatbot: chat + personas/memory/knowledge/images/tasks/reminders/
 prompts, a tools framework with approvals, **custom tools** (webhook + sandboxed
@@ -80,9 +80,10 @@ until step 3 — that's expected.
 
 ## Honest limits
 - Docker/Playwright/ComfyUI were **mock-tested** in the build environment
-  (15/15 tests: auth/roles, tool loop, approvals, custom webhook+JS sandbox,
+  (mock tests: auth/roles, tool loop, approvals, custom webhook+JS sandbox,
   MCP mock, browser mock + screenshot, sandbox traversal/run/git, Myanmar
-  knowledge search, image gallery, tasks/reminders, backup/restore).
+  knowledge search, image gallery, tasks/reminders, backup/restore,
+  wake bridge + fleet identity/declaration/routing — run `npm test`).
   Your first `docker compose up` + checklist above is the real proof.
 - Chat is non-streaming in VM edition (Thinking indicator, then full answer).
 - PDF/Office text extraction is best-effort; embeddings need an Ollama embed
@@ -94,3 +95,24 @@ until step 3 — that's expected.
   on this VM. Keep the VM isolated; don't mount host folders into it.
 - Single workspace per install (roles + per-user isolation inside it);
   multi-company tenancy is a later phase.
+
+## 7. Wake bridge (optional, v3.2+)
+Run this Node on an auto-pausing machine (e.g. InstaBox free) and let the
+always-on Cloudflare Worker queue jobs for it: set `WORKER_URL` +
+`NODE_PAIRING_SECRET` in `.env` (same secret as the Worker), restart the
+stack, and check Settings → Wake bridge (configured / polling / last job /
+idle stop; secret values are never shown). After 10 idle minutes
+(`NODE_IDLE_STOP_MINUTES`) polling stops so the machine can auto-pause —
+there is no keepalive. Full slim-install guide: INSTABOX-SETUP.md.
+
+## 8. Fleet identity (v3.3)
+This install is one fleet node. In `.env` set `NODE_ID` (stable slug,
+e.g. `proxmox-home`), `NODE_NAME`, `NODE_KIND`
+(proxmox/instabox/oracle/modal/vps/other) — or leave `NODE_ID` empty
+and one is generated + persisted in the app-data volume. Check
+Settings → **Node identity (fleet)** for id/name/kind and the
+models/capabilities declared to the Worker, then register that exact
+id in the Worker Fleet UI. Always-on machines (Proxmox/Oracle/VPS)
+also set `NODE_IDLE_STOP_MINUTES=0` so polling never idle-stops;
+InstaBox keeps 10. Full multi-node guide (incl. Oracle ARM + Modal):
+FLEET-SETUP.md.
