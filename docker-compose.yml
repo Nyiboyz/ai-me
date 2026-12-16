@@ -1,8 +1,9 @@
 # PersonalAI Node v3.1 — full VM/VPS edition.
 # Security defaults: app only on 127.0.0.1, Ollama NO published port.
-# Remote access via Tailscale/Twingate profile — never port-forward 8787.
+# Remote access via Twingate (recommended; Tailscale blocked in Myanmar) — never port-forward 8787.
 services:
   app:
+    container_name: personalai-app
     build: .
     container_name: personalai-node
     restart: unless-stopped
@@ -81,6 +82,23 @@ services:
     volumes:
       - tailscale-data:/var/lib/tailscale
     restart: unless-stopped
+
+  # Twingate connector — profile "twingate" (Kyaw: Tailscale blocked in Myanmar).
+  # In Twingate Admin: create Remote Network + Connector (Docker), copy tokens
+  # into .env, and add Resource: personalai-app port 8787 (or VM LAN IP:8787).
+  # Connector dials OUT only — no inbound ports opened.
+  twingate:
+    image: twingate/connector:latest
+    container_name: personalai-twingate
+    profiles: ["twingate"]
+    environment:
+      TWINGATE_NETWORK: "${TWINGATE_NETWORK:-}"
+      TWINGATE_ACCESS_TOKEN: "${TWINGATE_ACCESS_TOKEN:-}"
+      TWINGATE_REFRESH_TOKEN: "${TWINGATE_REFRESH_TOKEN:-}"
+      TWINGATE_LABEL_HOSTNAME: "personalai-node"
+    restart: unless-stopped
+    sysctls:
+      net.ipv4.ping_group_range: "0 2147483647"
 
 volumes:
   app-data:
